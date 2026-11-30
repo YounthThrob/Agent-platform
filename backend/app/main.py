@@ -1,0 +1,39 @@
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.api.v1 import policies, tools
+from app.core.config import settings
+from app.core.database import SessionLocal, init_db
+from app.seed.demo_data import seed_demo_data
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    if settings.auto_seed_demo_data:
+        db = SessionLocal()
+        try:
+            seed_demo_data(db)
+        finally:
+            db.close()
+    yield
+
+
+def create_app(*, enable_lifespan: bool = True) -> FastAPI:
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        lifespan=lifespan if enable_lifespan else None,
+    )
+    app.include_router(tools.router)
+    app.include_router(policies.router)
+
+    @app.get("/health", tags=["system"])
+    def health() -> dict[str, str]:
+        return {"status": "ok", "service": settings.app_name, "version": settings.app_version}
+
+    return app
+
+
+app = create_app()
