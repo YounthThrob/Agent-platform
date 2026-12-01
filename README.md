@@ -1,7 +1,28 @@
 # Agent Tool Execution Platform（企业级 Agent 工具执行平台）
 
-本项目旨在设计并规划一套统一接入**订单、CRM、工单、知识库、邮件、审批**等内部业务工具的企业级 Agent 工具执行平台，支持 **OpenAI Function Calling** 与 **MCP Server** 双协议接入，并提供完整的工具治理、权限校验、人工审批、幂等保障、全链路审计与离线回放评测能力。
+统一接入**订单、CRM、工单、知识库、邮件、审批** 6 大业务域工具的企业级 Agent 工具治理与安全执行平台，支持 **OpenAI Function Calling** 与 **MCP Server（Streamable HTTP / SSE）** 双协议，内置零信任策略引擎、写操作幂等账本与补偿句柄、`prepare / confirm / commit` 防 TOCTOU 篡改协议、异步人工审批与 Agent Checkpoint 恢复、限流熔断与 `unknown` 查单收敛、不可篡改脱敏审计日志以及 React/TypeScript 治理控制台。
 
-## 文档索引
+## 快速启动
 
-- [docs/PRD.md](docs/PRD.md) — 完整产品需求与架构设计文档（面向架构评审与深度设计，含系统架构图、7 步数据流时序图、三阶段写操作协议、四态执行状态机、7 大核心模块规格、API 契约、KPI 指标体系与架构取舍 Q&A）
+### 1. 启动后端（FastAPI）
+```powershell
+cd backend
+.\.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000
+```
+API 文档：`http://127.0.0.1:8000/docs`；运行全量自动化测试：
+```powershell
+cd backend
+.\.venv\Scripts\pytest.exe -v
+```
+
+### 2. 启动前端治理控制台（React + TypeScript）
+```powershell
+cd frontend
+npm run dev
+```
+浏览器访问：`http://127.0.0.1:5173`
+
+## 文档与规范索引
+
+- [docs/PRD.md](docs/PRD.md) — 完整产品需求与架构设计文档
+- `openspec/specs/` — OpenSpec 主规范（已同步 C1–C8 全部能力契约）
