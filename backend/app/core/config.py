@@ -7,6 +7,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./atep.db"
     auto_seed_demo_data: bool = True
     confirm_token_ttl_seconds: int = 900
+    approval_ttl_seconds: int = 7200
 
     model_config = SettingsConfigDict(
         env_prefix="ATEP_",

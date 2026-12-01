@@ -101,6 +101,8 @@ def create_prepared_operation(
     args_hash: str,
     is_compensatable: bool,
     impact_summary: str,
+    requires_approval: bool = False,
+    approval_id: str | None = None,
     ttl_seconds: int | None = None,
 ) -> tuple[ToolOperation, str]:
     raw_token, token_hash = generate_confirm_token()
@@ -120,6 +122,8 @@ def create_prepared_operation(
         business_id=None,
         is_compensatable=is_compensatable,
         confirm_token_hash=token_hash,
+        requires_approval=requires_approval,
+        approval_id=approval_id,
         impact_summary=impact_summary,
         token_expires_at=expires_at,
     )

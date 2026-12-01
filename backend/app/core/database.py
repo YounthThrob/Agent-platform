@@ -21,7 +21,9 @@ SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False, expi
 
 def init_db(target_engine=None) -> None:
     # Ensure all ORM models are registered before creating tables
+    import app.models.approval  # noqa: F401
     import app.models.audit  # noqa: F401
+    import app.models.checkpoint  # noqa: F401
     import app.models.operation  # noqa: F401
     import app.models.policy  # noqa: F401
     import app.models.tool  # noqa: F401

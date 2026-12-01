@@ -14,11 +14,12 @@ from app.adapters.mock_high_risk_writes import (
 )
 from app.adapters.mock_readonly import execute_readonly_mock
 from app.adapters.mock_writes import execute_low_risk_write_mock
+from app.core.config import settings
 from app.core.context import ExecutionContext
 from app.models.policy import PolicyEffect
 from app.models.tool import RiskLevel, ToolDefinition, ToolStatus
 from app.schemas.execution import ExecutionStatus, ToolExecuteRequest, ToolExecutionResult
-from app.services import audit_service, operation_service, policy_service, registry_service
+from app.services import approval_service, audit_service, operation_service, policy_service, registry_service
 from app.services.pii_masker import compute_args_hash, mask_pii_data
 
 
@@ -186,6 +187,25 @@ def _handle_high_risk_prepare(
             matched_policy_ids=matched_ids,
         )
 
+    approval_req = policy_service.evaluate_approval_requirement(tool, payload.arguments)
+    approval_id: str | None = None
+    ttl_seconds: int | None = None
+    if approval_req.requires_approval:
+        approval = approval_service.create_approval_request(
+            db,
+            operation_id=operation_id,
+            tenant_id=ctx.tenant_id,
+            requester_id=ctx.user_id,
+            tool_name=tool.name,
+            tool_version=tool.version,
+            risk_level=tool.risk_level,
+            required_roles=list(approval_req.required_roles),
+            impact_summary=precheck.impact_summary,
+            arguments=payload.arguments,
+        )
+        approval_id = approval.approval_id
+        ttl_seconds = settings.approval_ttl_seconds
+
     op, raw_token = operation_service.create_prepared_operation(
         db,
         operation_id=operation_id,
@@ -197,16 +217,27 @@ def _handle_high_risk_prepare(
         args_hash=args_hash,
         is_compensatable=tool.is_compensatable,
         impact_summary=precheck.impact_summary,
+        requires_approval=approval_req.requires_approval,
+        approval_id=approval_id,
+        ttl_seconds=ttl_seconds,
     )
     latency_ms = int((time.perf_counter() - started_at) * 1000)
+    decision_label = "REQUIRE_APPROVAL" if approval_req.requires_approval else "REQUIRE_CONFIRM"
+    summary_prefix = "预检通过，触发风控规则需人工审批" if approval_req.requires_approval else "预检通过，等待用户二次确认"
     result = ToolExecutionResult(
         operation_id=op.operation_id,
         status=ExecutionStatus.PENDING,
         is_compensatable=tool.is_compensatable,
-        policy_decision="REQUIRE_CONFIRM",
-        data={"phase": "prepare", "impact_summary": precheck.impact_summary},
-        observation_summary=f"预检通过，等待用户二次确认：{precheck.impact_summary}",
+        policy_decision=decision_label,
+        data={
+            "phase": "prepare",
+            "impact_summary": precheck.impact_summary,
+            "requires_approval": approval_req.requires_approval,
+            "approval_id": approval_id,
+        },
+        observation_summary=f"{summary_prefix}：{precheck.impact_summary}",
         confirm_token=raw_token,
+        approval_id=approval_id,
         impact_summary=precheck.impact_summary,
         token_expires_at=op.token_expires_at,
         latency_ms=latency_ms,
@@ -373,7 +404,135 @@ def _handle_high_risk_commit(
             matched_policy_ids=matched_ids,
         )
 
-    if op.status != "confirmed":
+    if op.requires_approval:
+        provided_approval_id = payload.approval_id.strip() if payload.approval_id else None
+        if not provided_approval_id:
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            result = ToolExecutionResult(
+                operation_id=target_op_id,
+                status=ExecutionStatus.FAILED,
+                is_compensatable=tool.is_compensatable,
+                policy_decision="REQUIRE_APPROVAL",
+                observation_summary="该高风险操作需要人工审批，提交缺少 approval_id。",
+                error_code="MISSING_APPROVAL_ID",
+                error_message="Commit requires approval_id for operations requiring human approval",
+                latency_ms=latency_ms,
+                trace_id=trace_id,
+            )
+            return _record_and_return(
+                db,
+                http_status=status.HTTP_400_BAD_REQUEST,
+                result=result,
+                ctx=ctx,
+                tool=tool,
+                payload=payload,
+                args_hash=args_hash,
+                matched_policy_ids=matched_ids,
+            )
+
+        if provided_approval_id != op.approval_id:
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            result = ToolExecutionResult(
+                operation_id=target_op_id,
+                status=ExecutionStatus.FAILED,
+                is_compensatable=tool.is_compensatable,
+                policy_decision="DENY",
+                observation_summary="提供的 approval_id 与当前操作不匹配。",
+                error_code="INVALID_APPROVAL_ID",
+                error_message="Provided approval_id does not match operation record",
+                latency_ms=latency_ms,
+                trace_id=trace_id,
+            )
+            return _record_and_return(
+                db,
+                http_status=status.HTTP_403_FORBIDDEN,
+                result=result,
+                ctx=ctx,
+                tool=tool,
+                payload=payload,
+                args_hash=args_hash,
+                matched_policy_ids=matched_ids,
+            )
+
+        approval = approval_service.get_approval_for_tenant(
+            db,
+            tenant_id=ctx.tenant_id,
+            approval_id=provided_approval_id,
+        )
+        if approval.status == "PENDING" and _ensure_utc(approval.expires_at) < now:
+            approval.status = "EXPIRED"
+            db.commit()
+
+        if approval.status == "PENDING":
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            result = ToolExecutionResult(
+                operation_id=target_op_id,
+                status=ExecutionStatus.FAILED,
+                is_compensatable=tool.is_compensatable,
+                policy_decision="REQUIRE_APPROVAL",
+                observation_summary="审批单仍在待审批中，禁止提前提交。",
+                error_code="APPROVAL_PENDING",
+                error_message=f"Approval '{provided_approval_id}' is still PENDING",
+                latency_ms=latency_ms,
+                trace_id=trace_id,
+            )
+            return _record_and_return(
+                db,
+                http_status=status.HTTP_403_FORBIDDEN,
+                result=result,
+                ctx=ctx,
+                tool=tool,
+                payload=payload,
+                args_hash=args_hash,
+                matched_policy_ids=matched_ids,
+            )
+        if approval.status == "EXPIRED":
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            result = ToolExecutionResult(
+                operation_id=target_op_id,
+                status=ExecutionStatus.FAILED,
+                is_compensatable=tool.is_compensatable,
+                policy_decision="DENY",
+                observation_summary="审批单已过期，禁止提交。",
+                error_code="APPROVAL_EXPIRED",
+                error_message=f"Approval '{provided_approval_id}' has expired",
+                latency_ms=latency_ms,
+                trace_id=trace_id,
+            )
+            return _record_and_return(
+                db,
+                http_status=status.HTTP_410_GONE,
+                result=result,
+                ctx=ctx,
+                tool=tool,
+                payload=payload,
+                args_hash=args_hash,
+                matched_policy_ids=matched_ids,
+            )
+        if approval.status != "APPROVED":
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            result = ToolExecutionResult(
+                operation_id=target_op_id,
+                status=ExecutionStatus.FAILED,
+                is_compensatable=tool.is_compensatable,
+                policy_decision="DENY",
+                observation_summary="审批单已被驳回，禁止提交。",
+                error_code="APPROVAL_REJECTED",
+                error_message=f"Approval '{provided_approval_id}' was rejected",
+                latency_ms=latency_ms,
+                trace_id=trace_id,
+            )
+            return _record_and_return(
+                db,
+                http_status=status.HTTP_403_FORBIDDEN,
+                result=result,
+                ctx=ctx,
+                tool=tool,
+                payload=payload,
+                args_hash=args_hash,
+                matched_policy_ids=matched_ids,
+            )
+    elif op.status != "confirmed":
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         result = ToolExecutionResult(
             operation_id=target_op_id,
@@ -435,11 +594,12 @@ def _handle_high_risk_commit(
         is_compensatable=tool.is_compensatable,
         retryable=False,
         handoff_required=False,
-        policy_decision="ALLOW_WITH_CONFIRM",
+        policy_decision="ALLOW_WITH_APPROVAL" if op.requires_approval else "ALLOW_WITH_CONFIRM",
         data=write_outcome.data,
         observation_summary=write_outcome.observation_summary,
         error_code=write_outcome.error_code,
         error_message=write_outcome.error_message,
+        approval_id=op.approval_id,
         latency_ms=latency_ms,
         trace_id=trace_id,
     )

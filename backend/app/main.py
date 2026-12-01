@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api.v1 import audit, confirmations, execution, operations, policies, tools
+from app.api.v1 import approvals, audit, checkpoints, confirmations, execution, operations, policies, tools
 from app.core.config import settings
 from app.core.database import SessionLocal, init_db
 from app.seed.demo_data import seed_demo_data
@@ -30,6 +30,8 @@ def create_app(*, enable_lifespan: bool = True) -> FastAPI:
     app.include_router(execution.router)
     app.include_router(operations.router)
     app.include_router(confirmations.router)
+    app.include_router(approvals.router)
+    app.include_router(checkpoints.router)
     app.include_router(policies.router)
     app.include_router(audit.router)
 

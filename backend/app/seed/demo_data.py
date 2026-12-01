@@ -336,6 +336,14 @@ DEMO_POLICIES: list[dict] = [
         "effect": PolicyEffect.DENY.value,
         "description": "显式禁止销售直接发起订单退款",
     },
+    # tenant_demo: manager（主管审批人：查看知识库/订单/工单/审批）
+    {
+        "tenant_id": "tenant_demo",
+        "role": "manager",
+        "tool_pattern": "*",
+        "effect": PolicyEffect.ALLOW.value,
+        "description": "主管可查看并审批业务操作",
+    },
     # tenant_demo: admin（全量工具可见）
     {
         "tenant_id": "tenant_demo",

@@ -32,6 +32,8 @@ class ToolOperation(Base):
     compensation_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     result_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     confirm_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    requires_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    approval_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     impact_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

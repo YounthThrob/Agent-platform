@@ -17,6 +17,13 @@ class PolicyEvaluationResult:
     reason: str
 
 
+@dataclass(frozen=True)
+class ApprovalRequirement:
+    requires_approval: bool
+    required_roles: tuple[str, ...] = ()
+    reason: str = ""
+
+
 def create_policy(db: Session, payload: PolicyCreateRequest) -> PolicyRule:
     rule = PolicyRule(
         tenant_id=payload.tenant_id,
@@ -143,3 +150,22 @@ def evaluate_execution(
         matched_policy_ids=(),
         reason=f"Default deny: no matching ALLOW policy for tenant '{ctx.tenant_id}' roles {list(ctx.roles)} on '{tool.name}'",
     )
+
+
+def evaluate_approval_requirement(tool: ToolDefinition, arguments: dict) -> ApprovalRequirement:
+    """Parameter-level ABAC risk routing for high-risk write tools."""
+    if tool.name == "order.create_refund":
+        amount = float(arguments.get("refund_amount", 0) or 0)
+        if amount > 200.0:
+            return ApprovalRequirement(
+                requires_approval=True,
+                required_roles=("manager", "finance", "admin"),
+                reason=f"Refund amount ¥{amount:.2f} exceeds auto-confirm threshold ¥200.00",
+            )
+    if tool.name == "ticket.escalate_p0":
+        return ApprovalRequirement(
+            requires_approval=True,
+            required_roles=("manager", "oncall_lead", "admin"),
+            reason="P0 incident escalation requires manager or oncall_lead approval",
+        )
+    return ApprovalRequirement(requires_approval=False)

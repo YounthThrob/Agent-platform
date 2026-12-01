@@ -45,6 +45,7 @@ class ToolExecutionResult(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     confirm_token: str | None = None
+    approval_id: str | None = None
     impact_summary: str | None = None
     token_expires_at: datetime | None = None
     latency_ms: int = 0
