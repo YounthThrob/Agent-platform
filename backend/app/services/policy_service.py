@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
 from sqlalchemy import select
@@ -7,6 +8,13 @@ from app.core.context import ExecutionContext
 from app.models.policy import PolicyEffect, PolicyRule
 from app.models.tool import RISK_LEVEL_ORDER, RiskLevel, ToolDefinition
 from app.schemas.policy import PolicyCreateRequest
+
+
+@dataclass(frozen=True)
+class PolicyEvaluationResult:
+    decision: str  # ALLOW | DENY
+    matched_policy_ids: tuple[str, ...]
+    reason: str
 
 
 def create_policy(db: Session, payload: PolicyCreateRequest) -> PolicyRule:
@@ -85,3 +93,53 @@ def filter_visible_tools(
         return []
 
     return [tool for tool in candidates if is_tool_visible(tool, rules)]
+
+
+def evaluate_execution(
+    db: Session,
+    ctx: ExecutionContext,
+    tool: ToolDefinition,
+) -> PolicyEvaluationResult:
+    """Evaluate runtime execution permission with Default Deny and Explicit DENY precedence."""
+    if not ctx.roles:
+        return PolicyEvaluationResult(
+            decision=PolicyEffect.DENY.value,
+            matched_policy_ids=(),
+            reason="No roles present in execution context",
+        )
+
+    stmt = select(PolicyRule).where(
+        PolicyRule.tenant_id == ctx.tenant_id,
+        PolicyRule.role.in_(list(ctx.roles)),
+        PolicyRule.enabled.is_(True),
+    )
+    rules = list(db.scalars(stmt).all())
+
+    deny_ids: list[str] = []
+    allow_ids: list[str] = []
+    for rule in rules:
+        if not _rule_matches_tool(rule, tool):
+            continue
+        if rule.effect == PolicyEffect.DENY.value:
+            deny_ids.append(rule.id)
+        elif rule.effect == PolicyEffect.ALLOW.value:
+            allow_ids.append(rule.id)
+
+    if deny_ids:
+        return PolicyEvaluationResult(
+            decision=PolicyEffect.DENY.value,
+            matched_policy_ids=tuple(deny_ids),
+            reason=f"Explicit DENY policy matched for tool '{tool.name}'",
+        )
+    if allow_ids:
+        return PolicyEvaluationResult(
+            decision=PolicyEffect.ALLOW.value,
+            matched_policy_ids=tuple(allow_ids),
+            reason=f"ALLOW policy matched for tool '{tool.name}'",
+        )
+
+    return PolicyEvaluationResult(
+        decision=PolicyEffect.DENY.value,
+        matched_policy_ids=(),
+        reason=f"Default deny: no matching ALLOW policy for tenant '{ctx.tenant_id}' roles {list(ctx.roles)} on '{tool.name}'",
+    )

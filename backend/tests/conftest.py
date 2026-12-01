@@ -18,6 +18,7 @@ def db_session() -> Generator[Session, None, None]:
         poolclass=StaticPool,
         future=True,
     )
+    import app.models.audit  # noqa: F401
     import app.models.policy  # noqa: F401
     import app.models.tool  # noqa: F401
 
