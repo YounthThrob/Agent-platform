@@ -104,9 +104,9 @@ export function ApprovalsView({ identity, onReturnPlayground }: Props) {
                 </td>
                 <td>
                   <div>{item.impact_summary}</div>
-                  <pre>{JSON.stringify(item.arguments_summary, null, 2)}</pre>
+                  <pre style={{ maxWidth: 360 }}>{JSON.stringify(item.arguments_summary, null, 2)}</pre>
                 </td>
-                <td>
+                <td style={{ whiteSpace: "nowrap" }}>
                   <span
                     className={`badge ${
                       item.status === "APPROVED"
@@ -120,7 +120,7 @@ export function ApprovalsView({ identity, onReturnPlayground }: Props) {
                   </span>
                   {item.approver_id && <div className="muted">审批人：{item.approver_id}</div>}
                 </td>
-                <td>
+                <td style={{ whiteSpace: "nowrap" }}>
                   {item.status === "PENDING" ? (
                     <div className="row" style={{ gap: 6 }}>
                       <button

@@ -25,4 +25,5 @@ npm run dev
 ## 文档与规范索引
 
 - [docs/PRD.md](docs/PRD.md) — 完整产品需求与架构设计文档
-- `openspec/specs/` — OpenSpec 主规范（已同步 C1–C8 全部能力契约）
+- [docs/INTERVIEW_PITCH_15MIN.md](docs/INTERVIEW_PITCH_15MIN.md) — 15 分钟架构讲解脚本、3 分钟 Demo 路径与高频面试追问速答
+- `openspec/specs/` — OpenSpec 主规范（已同步 C1–C9 全部能力契约）

@@ -123,6 +123,8 @@ body {
   border-radius: var(--radius);
   padding: 18px;
   margin-bottom: 16px;
+  min-width: 0;
+  overflow-x: auto;
 }
 
 .card h2,
@@ -132,7 +134,7 @@ body {
 
 .grid-2 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 16px;
 }
 
@@ -205,6 +207,8 @@ textarea {
   padding: 8px 10px;
   font-size: 13px;
   font-family: inherit;
+  max-width: 100%;
+  min-width: 0;
 }
 
 textarea {

@@ -53,9 +53,11 @@ const DEFAULT_ARGS_BY_TOOL: Record<string, Record<string, unknown>> = {
 export function PlaygroundView({ identity, pendingFlow, setPendingFlow, onNavigateApprovals }: Props) {
   const [protocol, setProtocol] = useState<"fc" | "mcp">("fc");
   const [visibleTools, setVisibleTools] = useState<Array<{ name: string; description: string }>>([]);
-  const [selectedTool, setSelectedTool] = useState<string>("order.get_detail");
+  const [selectedTool, setSelectedTool] = useState<string>(
+    () => pendingFlow?.toolName ?? "order.get_detail"
+  );
   const [argsText, setArgsText] = useState<string>(
-    JSON.stringify(DEFAULT_ARGS_BY_TOOL["order.get_detail"], null, 2)
+    () => pendingFlow?.argumentsText ?? JSON.stringify(DEFAULT_ARGS_BY_TOOL["order.get_detail"], null, 2)
   );
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => `idem_${Date.now()}`);
   const [lastHttpStatus, setLastHttpStatus] = useState<number | null>(null);
