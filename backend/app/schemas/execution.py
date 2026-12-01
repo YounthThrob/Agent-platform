@@ -1,3 +1,4 @@
+from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
@@ -43,5 +44,8 @@ class ToolExecutionResult(BaseModel):
     observation_summary: str
     error_code: str | None = None
     error_message: str | None = None
+    confirm_token: str | None = None
+    impact_summary: str | None = None
+    token_expires_at: datetime | None = None
     latency_ms: int = 0
     trace_id: str

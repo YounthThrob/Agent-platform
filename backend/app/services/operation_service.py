@@ -1,18 +1,38 @@
+import hashlib
 import hmac
+import secrets
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.adapters.mock_high_risk_writes import compensate_high_risk_write_mock
 from app.adapters.mock_writes import compensate_write_mock
+from app.core.config import settings
 from app.core.context import ExecutionContext
 from app.models.operation import ToolOperation
+from app.schemas.confirmation import ConfirmationResponse
 from app.schemas.operation import CompensateRequest, CompensateResponse
 from app.services import audit_service
 from app.services.pii_masker import compute_args_hash
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def hash_confirm_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def generate_confirm_token() -> tuple[str, str]:
+    raw_token = f"ctok_{secrets.token_hex(16)}"
+    return raw_token, hash_confirm_token(raw_token)
 
 
 def find_by_idempotency_key(
@@ -67,6 +87,153 @@ def create_operation_record(
     db.commit()
     db.refresh(record)
     return record
+
+
+def create_prepared_operation(
+    db: Session,
+    *,
+    operation_id: str,
+    tenant_id: str,
+    user_id: str,
+    tool_name: str,
+    tool_version: str,
+    risk_level: str,
+    args_hash: str,
+    is_compensatable: bool,
+    impact_summary: str,
+    ttl_seconds: int | None = None,
+) -> tuple[ToolOperation, str]:
+    raw_token, token_hash = generate_confirm_token()
+    ttl = ttl_seconds if ttl_seconds is not None else settings.confirm_token_ttl_seconds
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+
+    record = ToolOperation(
+        operation_id=operation_id,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        idempotency_key=None,
+        tool_name=tool_name,
+        tool_version=tool_version,
+        risk_level=risk_level,
+        args_hash=args_hash,
+        status="prepared",
+        business_id=None,
+        is_compensatable=is_compensatable,
+        confirm_token_hash=token_hash,
+        impact_summary=impact_summary,
+        token_expires_at=expires_at,
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+    return record, raw_token
+
+
+def confirm_by_token(
+    db: Session,
+    *,
+    ctx: ExecutionContext,
+    confirm_token: str,
+) -> ConfirmationResponse:
+    started_at = time.perf_counter()
+    token_hash = hash_confirm_token(confirm_token)
+    op = db.scalar(select(ToolOperation).where(ToolOperation.confirm_token_hash == token_hash))
+    if op is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error_code": "INVALID_CONFIRM_TOKEN",
+                "message": "Confirmation token is invalid or does not exist",
+            },
+        )
+
+    if op.tenant_id != ctx.tenant_id or op.user_id != ctx.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": "CONFIRMATION_FORBIDDEN",
+                "message": "Only the initiating user in the same tenant can confirm this operation",
+            },
+        )
+
+    now = datetime.now(timezone.utc)
+    if op.token_consumed_at is not None or op.status in ("confirmed", "succeeded", "compensated"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error_code": "CONFIRM_TOKEN_ALREADY_USED",
+                "message": f"Confirmation token has already been used (status: '{op.status}')",
+            },
+        )
+
+    if op.token_expires_at is not None and _ensure_utc(op.token_expires_at) < now:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail={
+                "error_code": "CONFIRM_TOKEN_EXPIRED",
+                "message": "Confirmation token has expired; please re-run prepare",
+            },
+        )
+
+    op.status = "confirmed"
+    op.confirmed_at = now
+    op.confirmed_by = ctx.user_id
+    db.commit()
+    db.refresh(op)
+
+    latency_ms = int((time.perf_counter() - started_at) * 1000)
+    confirm_args = {"operation_id": op.operation_id, "action": "user_confirm"}
+    audit_service.record_audit_log(
+        db,
+        trace_id=uuid4().hex,
+        session_id=None,
+        operation_id=op.operation_id,
+        ctx=ctx,
+        tool_name=f"{op.tool_name}.confirm",
+        tool_version=op.tool_version,
+        risk_level=op.risk_level,
+        arguments=confirm_args,
+        args_hash=compute_args_hash(confirm_args),
+        policy_decision="CONFIRMED",
+        matched_policy_ids=[],
+        result_status="confirmed",
+        business_id=None,
+        error_code=None,
+        error_message=None,
+        latency_ms=latency_ms,
+    )
+
+    return ConfirmationResponse(
+        operation_id=op.operation_id,
+        tool_name=op.tool_name,
+        status=op.status,
+        impact_summary=op.impact_summary,
+        confirmed_by=ctx.user_id,
+        confirmed_at=now,
+    )
+
+
+def finalize_committed_operation(
+    db: Session,
+    *,
+    op: ToolOperation,
+    idempotency_key: str,
+    op_status: str,
+    business_id: str | None,
+    compensation_handle: str | None,
+    compensation_payload: dict | None,
+    result_payload: dict,
+) -> ToolOperation:
+    op.idempotency_key = idempotency_key
+    op.status = op_status
+    op.business_id = business_id
+    op.compensation_handle = compensation_handle
+    op.compensation_payload = compensation_payload
+    op.result_payload = result_payload
+    op.token_consumed_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(op)
+    return op
 
 
 def get_operation_for_tenant(db: Session, *, tenant_id: str, operation_id: str) -> ToolOperation:
@@ -133,7 +300,12 @@ def compensate_operation(
             },
         )
 
-    comp_data, comp_summary = compensate_write_mock(op.tool_name, op.compensation_payload)
+    high_risk_comp = compensate_high_risk_write_mock(op.tool_name, op.compensation_payload)
+    if high_risk_comp is not None:
+        comp_data, comp_summary = high_risk_comp
+    else:
+        comp_data, comp_summary = compensate_write_mock(op.tool_name, op.compensation_payload)
+
     now = datetime.now(timezone.utc)
     op.status = "compensated"
     op.compensated_at = now

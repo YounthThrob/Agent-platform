@@ -1,4 +1,6 @@
+import hmac
 import time
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import HTTPException, status
@@ -6,6 +8,10 @@ from jsonschema import Draft7Validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.adapters.mock_high_risk_writes import (
+    execute_high_risk_write_mock,
+    precheck_high_risk_write,
+)
 from app.adapters.mock_readonly import execute_readonly_mock
 from app.adapters.mock_writes import execute_low_risk_write_mock
 from app.core.context import ExecutionContext
@@ -14,6 +20,12 @@ from app.models.tool import RiskLevel, ToolDefinition, ToolStatus
 from app.schemas.execution import ExecutionStatus, ToolExecuteRequest, ToolExecutionResult
 from app.services import audit_service, operation_service, policy_service, registry_service
 from app.services.pii_masker import compute_args_hash, mask_pii_data
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def normalize_tool_name(raw_name: str) -> str:
@@ -111,6 +123,350 @@ def _record_and_return(
     return http_status, result
 
 
+def _handle_high_risk_prepare(
+    db: Session,
+    *,
+    ctx: ExecutionContext,
+    tool: ToolDefinition,
+    payload: ToolExecuteRequest,
+    operation_id: str,
+    trace_id: str,
+    args_hash: str,
+    matched_ids: list[str],
+    started_at: float,
+) -> tuple[int, ToolExecutionResult]:
+    schema_errors = _validate_arguments(tool, payload.arguments)
+    if schema_errors:
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        error_msg = "; ".join(schema_errors)
+        result = ToolExecutionResult(
+            operation_id=operation_id,
+            status=ExecutionStatus.FAILED,
+            is_compensatable=tool.is_compensatable,
+            policy_decision="ALLOW",
+            observation_summary=f"工具 {tool.name} 参数校验失败：{error_msg}",
+            error_code="INVALID_ARGUMENTS",
+            error_message=error_msg,
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    precheck = precheck_high_risk_write(tool, payload.arguments, ctx)
+    if not precheck.passed:
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        result = ToolExecutionResult(
+            operation_id=operation_id,
+            status=ExecutionStatus.FAILED,
+            is_compensatable=tool.is_compensatable,
+            policy_decision="REQUIRE_CONFIRM",
+            observation_summary=f"预检失败：{precheck.error_message}",
+            error_code=precheck.error_code or "PRECHECK_FAILED",
+            error_message=precheck.error_message,
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_200_OK,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    op, raw_token = operation_service.create_prepared_operation(
+        db,
+        operation_id=operation_id,
+        tenant_id=ctx.tenant_id,
+        user_id=ctx.user_id,
+        tool_name=tool.name,
+        tool_version=tool.version,
+        risk_level=tool.risk_level,
+        args_hash=args_hash,
+        is_compensatable=tool.is_compensatable,
+        impact_summary=precheck.impact_summary,
+    )
+    latency_ms = int((time.perf_counter() - started_at) * 1000)
+    result = ToolExecutionResult(
+        operation_id=op.operation_id,
+        status=ExecutionStatus.PENDING,
+        is_compensatable=tool.is_compensatable,
+        policy_decision="REQUIRE_CONFIRM",
+        data={"phase": "prepare", "impact_summary": precheck.impact_summary},
+        observation_summary=f"预检通过，等待用户二次确认：{precheck.impact_summary}",
+        confirm_token=raw_token,
+        impact_summary=precheck.impact_summary,
+        token_expires_at=op.token_expires_at,
+        latency_ms=latency_ms,
+        trace_id=trace_id,
+    )
+    return _record_and_return(
+        db,
+        http_status=status.HTTP_200_OK,
+        result=result,
+        ctx=ctx,
+        tool=tool,
+        payload=payload,
+        args_hash=args_hash,
+        matched_policy_ids=matched_ids,
+    )
+
+
+def _handle_high_risk_commit(
+    db: Session,
+    *,
+    ctx: ExecutionContext,
+    tool: ToolDefinition,
+    payload: ToolExecuteRequest,
+    operation_id: str,
+    trace_id: str,
+    args_hash: str,
+    matched_ids: list[str],
+    started_at: float,
+) -> tuple[int, ToolExecutionResult]:
+    idem_key = payload.idempotency_key.strip() if payload.idempotency_key else None
+    confirm_token = payload.confirm_token.strip() if payload.confirm_token else None
+    target_op_id = payload.operation_id.strip() if payload.operation_id else None
+
+    if not target_op_id or not confirm_token or not idem_key:
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        error_msg = "High-risk commit requires operation_id, confirm_token, and idempotency_key"
+        result = ToolExecutionResult(
+            operation_id=operation_id,
+            status=ExecutionStatus.FAILED,
+            is_compensatable=tool.is_compensatable,
+            policy_decision="ALLOW",
+            observation_summary="高风险写操作提交缺少必需凭证（operation_id / confirm_token / idempotency_key）。",
+            error_code="MISSING_COMMIT_CREDENTIALS",
+            error_message=error_msg,
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_400_BAD_REQUEST,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    # Idempotency check before token consumption so safe retries return cached result
+    existing_idem = operation_service.find_by_idempotency_key(
+        db,
+        tenant_id=ctx.tenant_id,
+        idempotency_key=idem_key,
+    )
+    if existing_idem is not None:
+        if existing_idem.tool_name != tool.name or existing_idem.args_hash != args_hash:
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            result = ToolExecutionResult(
+                operation_id=target_op_id,
+                status=ExecutionStatus.FAILED,
+                is_compensatable=tool.is_compensatable,
+                policy_decision="ALLOW",
+                observation_summary=f"幂等键 {idem_key} 参数冲突，拒绝提交。",
+                error_code="IDEMPOTENCY_CONFLICT",
+                error_message=f"idempotency_key '{idem_key}' already bound to different arguments",
+                latency_ms=latency_ms,
+                trace_id=trace_id,
+            )
+            return _record_and_return(
+                db,
+                http_status=status.HTTP_409_CONFLICT,
+                result=result,
+                ctx=ctx,
+                tool=tool,
+                payload=payload,
+                args_hash=args_hash,
+                matched_policy_ids=matched_ids,
+            )
+        cached_result = ToolExecutionResult.model_validate(existing_idem.result_payload)
+        return status.HTTP_200_OK, cached_result
+
+    op = operation_service.get_operation_for_tenant(db, tenant_id=ctx.tenant_id, operation_id=target_op_id)
+    provided_hash = operation_service.hash_confirm_token(confirm_token)
+    if not op.confirm_token_hash or not hmac.compare_digest(provided_hash, op.confirm_token_hash):
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        result = ToolExecutionResult(
+            operation_id=target_op_id,
+            status=ExecutionStatus.FAILED,
+            is_compensatable=tool.is_compensatable,
+            policy_decision="DENY",
+            observation_summary="confirm_token 无效或与 operation_id 不匹配。",
+            error_code="INVALID_CONFIRM_TOKEN",
+            error_message="confirm_token does not match operation_id",
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_403_FORBIDDEN,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    if op.token_consumed_at is not None:
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        result = ToolExecutionResult(
+            operation_id=target_op_id,
+            status=ExecutionStatus.FAILED,
+            is_compensatable=tool.is_compensatable,
+            policy_decision="DENY",
+            observation_summary="confirm_token 已被消费，禁止重复使用。",
+            error_code="CONFIRM_TOKEN_ALREADY_USED",
+            error_message="confirm_token has already been consumed",
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_409_CONFLICT,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    now = datetime.now(timezone.utc)
+    if op.token_expires_at is not None and _ensure_utc(op.token_expires_at) < now:
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        result = ToolExecutionResult(
+            operation_id=target_op_id,
+            status=ExecutionStatus.FAILED,
+            is_compensatable=tool.is_compensatable,
+            policy_decision="DENY",
+            observation_summary="confirm_token 已过期，请重新执行 prepare。",
+            error_code="CONFIRM_TOKEN_EXPIRED",
+            error_message="confirm_token has expired",
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_410_GONE,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    if op.status != "confirmed":
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        result = ToolExecutionResult(
+            operation_id=target_op_id,
+            status=ExecutionStatus.FAILED,
+            is_compensatable=tool.is_compensatable,
+            policy_decision="REQUIRE_CONFIRM",
+            observation_summary="操作尚未完成二次确认，禁止提交执行。",
+            error_code="CONFIRMATION_REQUIRED",
+            error_message=f"Operation '{target_op_id}' must be confirmed before commit (current status: '{op.status}')",
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_403_FORBIDDEN,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    # Anti-tampering (TOCTOU) defense: args_hash and tool_name MUST match prepared snapshot
+    if op.tool_name != tool.name or not hmac.compare_digest(args_hash, op.args_hash):
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        result = ToolExecutionResult(
+            operation_id=target_op_id,
+            status=ExecutionStatus.FAILED,
+            is_compensatable=tool.is_compensatable,
+            policy_decision="DENY",
+            observation_summary="检测到提交参数与预检确认参数不一致（疑似参数篡改），已拒绝执行！",
+            error_code="ARGS_TAMPERED",
+            error_message="Commit arguments hash does not match prepared args_hash",
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_403_FORBIDDEN,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    write_outcome = execute_high_risk_write_mock(tool, payload.arguments, ctx)
+    compensation_handle = (
+        f"comp_{uuid4().hex}" if (write_outcome.succeeded and tool.is_compensatable) else None
+    )
+    latency_ms = int((time.perf_counter() - started_at) * 1000)
+    result = ToolExecutionResult(
+        operation_id=target_op_id,
+        status=ExecutionStatus.SUCCEEDED if write_outcome.succeeded else ExecutionStatus.FAILED,
+        business_id=write_outcome.business_id,
+        compensation_handle=compensation_handle,
+        is_compensatable=tool.is_compensatable,
+        retryable=False,
+        handoff_required=False,
+        policy_decision="ALLOW_WITH_CONFIRM",
+        data=write_outcome.data,
+        observation_summary=write_outcome.observation_summary,
+        error_code=write_outcome.error_code,
+        error_message=write_outcome.error_message,
+        latency_ms=latency_ms,
+        trace_id=trace_id,
+    )
+
+    operation_service.finalize_committed_operation(
+        db,
+        op=op,
+        idempotency_key=idem_key,
+        op_status=result.status.value,
+        business_id=result.business_id,
+        compensation_handle=compensation_handle,
+        compensation_payload=write_outcome.compensation_payload,
+        result_payload=result.model_dump(mode="json"),
+    )
+
+    return _record_and_return(
+        db,
+        http_status=status.HTTP_200_OK,
+        result=result,
+        ctx=ctx,
+        tool=tool,
+        payload=payload,
+        args_hash=args_hash,
+        matched_policy_ids=matched_ids,
+    )
+
+
 def execute_tool(
     db: Session,
     ctx: ExecutionContext,
@@ -153,8 +509,33 @@ def execute_tool(
             matched_policy_ids=matched_ids,
         )
 
-    # Step 2: Guard high-risk write tools (L2/L3 or supports_prepare=True) from direct auto execution
+    # Step 2: High-risk write tools (L2/L3 or supports_prepare=True) -> prepare/confirm/commit
     if _is_high_risk_write(tool):
+        if payload.phase == "prepare":
+            return _handle_high_risk_prepare(
+                db,
+                ctx=ctx,
+                tool=tool,
+                payload=payload,
+                operation_id=operation_id,
+                trace_id=trace_id,
+                args_hash=args_hash,
+                matched_ids=matched_ids,
+                started_at=started_at,
+            )
+        if payload.phase == "commit":
+            return _handle_high_risk_commit(
+                db,
+                ctx=ctx,
+                tool=tool,
+                payload=payload,
+                operation_id=operation_id,
+                trace_id=trace_id,
+                args_hash=args_hash,
+                matched_ids=matched_ids,
+                started_at=started_at,
+            )
+
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         error_msg = f"High-risk write tool '{tool.name}' ({tool.risk_level}) requires prepare/confirm/commit flow"
         result = ToolExecutionResult(
