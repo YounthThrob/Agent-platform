@@ -15,9 +15,10 @@ from app.core.config import settings
 from app.core.context import ExecutionContext
 from app.models.operation import ToolOperation
 from app.schemas.confirmation import ConfirmationResponse
-from app.schemas.operation import CompensateRequest, CompensateResponse
+from app.schemas.operation import CompensateRequest, CompensateResponse, ReconcileResponse
 from app.services import audit_service
 from app.services.pii_masker import compute_args_hash
+from app.services.resilience import resilience_manager
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -346,4 +347,118 @@ def compensate_operation(
         compensation_summary=comp_summary,
         data=comp_data,
         compensated_at=now,
+    )
+
+
+def reconcile_unknown_operation(
+    db: Session,
+    *,
+    ctx: ExecutionContext,
+    operation_id: str,
+) -> ReconcileResponse:
+    started_at = time.perf_counter()
+    op = get_operation_for_tenant(db, tenant_id=ctx.tenant_id, operation_id=operation_id)
+
+    if op.status != "unknown":
+        return ReconcileResponse(
+            operation_id=op.operation_id,
+            tool_name=op.tool_name,
+            status=op.status,
+            reconciled=True,
+            handoff_required=False,
+            business_id=op.business_id,
+            compensation_handle=op.compensation_handle,
+            summary=f"操作 {op.operation_id} 当前已处于确定状态 '{op.status}'，无需对账。",
+        )
+
+    # Irreversible external tools without downstream status query cannot be auto-reconciled
+    if not op.is_compensatable or not op.idempotency_key:
+        return ReconcileResponse(
+            operation_id=op.operation_id,
+            tool_name=op.tool_name,
+            status="unknown",
+            reconciled=False,
+            handoff_required=True,
+            business_id=op.business_id,
+            compensation_handle=None,
+            summary=f"不可逆工具 {op.tool_name} 无自动查单对账能力，保持 unknown 状态，请转人工核对。",
+        )
+
+    downstream = resilience_manager.lookup_downstream_status(
+        tenant_id=op.tenant_id,
+        idempotency_key=op.idempotency_key,
+    )
+    if downstream is not None:
+        comp_handle = f"comp_{uuid4().hex}" if op.is_compensatable else None
+        op.status = "succeeded"
+        op.business_id = downstream.get("business_id")
+        op.compensation_handle = comp_handle
+        op.compensation_payload = downstream.get("compensation_payload")
+        if isinstance(op.result_payload, dict):
+            updated_payload = dict(op.result_payload)
+            updated_payload.update(
+                {
+                    "status": "succeeded",
+                    "business_id": op.business_id,
+                    "compensation_handle": comp_handle,
+                    "data": downstream.get("data"),
+                    "error_code": None,
+                    "error_message": None,
+                    "handoff_required": False,
+                    "observation_summary": f"经对账查单确认下游已执行成功，业务单号 {op.business_id}。",
+                }
+            )
+            op.result_payload = updated_payload
+        db.commit()
+        db.refresh(op)
+        summary = f"对账查单确认下游已执行成功，操作 {op.operation_id} 已收敛为 succeeded（business_id={op.business_id}）。"
+    else:
+        op.status = "failed"
+        if isinstance(op.result_payload, dict):
+            updated_payload = dict(op.result_payload)
+            updated_payload.update(
+                {
+                    "status": "failed",
+                    "error_code": "RECONCILED_NOT_EXECUTED",
+                    "error_message": "Downstream status lookup confirmed operation was not executed",
+                    "handoff_required": False,
+                    "observation_summary": "经对账查单确认下游未执行该写操作，已安全收敛为 failed。",
+                }
+            )
+            op.result_payload = updated_payload
+        db.commit()
+        db.refresh(op)
+        summary = f"对账查单确认下游未执行，操作 {op.operation_id} 已安全收敛为 failed。"
+
+    latency_ms = int((time.perf_counter() - started_at) * 1000)
+    reconcile_args = {"operation_id": op.operation_id, "idempotency_key": op.idempotency_key}
+    audit_service.record_audit_log(
+        db,
+        trace_id=uuid4().hex,
+        session_id=None,
+        operation_id=op.operation_id,
+        ctx=ctx,
+        tool_name=f"{op.tool_name}.reconcile",
+        tool_version=op.tool_version,
+        risk_level=op.risk_level,
+        arguments=reconcile_args,
+        args_hash=compute_args_hash(reconcile_args),
+        policy_decision="ALLOW",
+        matched_policy_ids=[],
+        result_status=op.status,
+        business_id=op.business_id,
+        error_code=None if op.status == "succeeded" else "RECONCILED_NOT_EXECUTED",
+        error_message=None,
+        latency_ms=latency_ms,
+    )
+
+    return ReconcileResponse(
+        operation_id=op.operation_id,
+        tool_name=op.tool_name,
+        status=op.status,
+        reconciled=True,
+        handoff_required=False,
+        business_id=op.business_id,
+        compensation_handle=op.compensation_handle,
+        summary=summary,
     )

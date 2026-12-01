@@ -26,9 +26,11 @@ def db_session() -> Generator[Session, None, None]:
     import app.models.tool  # noqa: F401
     from app.adapters.mock_high_risk_writes import reset_high_risk_write_stores
     from app.adapters.mock_writes import reset_mock_write_stores
+    from app.services.resilience import reset_resilience_state
 
     reset_mock_write_stores()
     reset_high_risk_write_stores()
+    reset_resilience_state()
 
     Base.metadata.create_all(bind=engine)
     TestingSessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)

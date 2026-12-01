@@ -27,6 +27,7 @@ class AuditLogResponse(BaseModel):
     error_code: str | None
     error_message: str | None
     latency_ms: int
+    retry_count: int = 0
     created_at: datetime
 
 

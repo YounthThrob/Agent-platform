@@ -25,6 +25,7 @@ def record_audit_log(
     error_code: str | None,
     error_message: str | None,
     latency_ms: int,
+    retry_count: int = 0,
     app_id: str | None = None,
 ) -> AuditLog:
     entry = AuditLog(
@@ -47,6 +48,7 @@ def record_audit_log(
         error_code=error_code,
         error_message=error_message,
         latency_ms=latency_ms,
+        retry_count=retry_count,
     )
     db.add(entry)
     db.commit()

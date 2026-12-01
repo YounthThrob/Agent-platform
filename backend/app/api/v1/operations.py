@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.core.context import ExecutionContext, get_execution_context
 from app.core.database import get_db
-from app.schemas.operation import CompensateRequest, CompensateResponse, OperationResponse
+from app.schemas.operation import CompensateRequest, CompensateResponse, OperationResponse, ReconcileResponse
 from app.services import operation_service
 
 router = APIRouter(prefix="/v1/operations", tags=["operations"])
@@ -31,4 +31,17 @@ def compensate_operation(
         ctx=ctx,
         operation_id=operation_id,
         payload=payload,
+    )
+
+
+@router.post("/{operation_id}/reconcile", response_model=ReconcileResponse)
+def reconcile_operation(
+    operation_id: str,
+    ctx: ExecutionContext = Depends(get_execution_context),
+    db: Session = Depends(get_db),
+) -> ReconcileResponse:
+    return operation_service.reconcile_unknown_operation(
+        db,
+        ctx=ctx,
+        operation_id=operation_id,
     )

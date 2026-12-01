@@ -38,3 +38,14 @@ class CompensateResponse(BaseModel):
     compensation_summary: str
     data: dict[str, Any] | None = None
     compensated_at: datetime
+
+
+class ReconcileResponse(BaseModel):
+    operation_id: str
+    tool_name: str
+    status: str
+    reconciled: bool
+    handoff_required: bool
+    business_id: str | None = None
+    compensation_handle: str | None = None
+    summary: str
