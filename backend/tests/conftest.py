@@ -21,6 +21,7 @@ def db_session() -> Generator[Session, None, None]:
     import app.models.approval  # noqa: F401
     import app.models.audit  # noqa: F401
     import app.models.checkpoint  # noqa: F401
+    import app.models.evaluation  # noqa: F401
     import app.models.operation  # noqa: F401
     import app.models.policy  # noqa: F401
     import app.models.tool  # noqa: F401

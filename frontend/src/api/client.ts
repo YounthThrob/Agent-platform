@@ -1,7 +1,10 @@
 import type {
   ApprovalRecord,
   AuditLogItem,
+  EvalCaseItem,
+  EvalRunReport,
   IdentityContext,
+  PlatformMetrics,
   PolicyRule,
   RiskLevel,
   ToolDefinition,
@@ -163,5 +166,20 @@ export const apiClient = {
       `/v1/audit/logs?${qs.toString()}`,
       identity
     );
+  },
+
+  async listEvalCases(identity: IdentityContext) {
+    return requestJson<EvalCaseItem[]>("/v1/eval/cases", identity);
+  },
+
+  async runEvalReplay(identity: IdentityContext) {
+    return requestJson<EvalRunReport>("/v1/eval/runs", identity, {
+      method: "POST",
+      body: JSON.stringify({ min_param_accuracy: 0.9, min_unauthorized_block_rate: 1.0 }),
+    });
+  },
+
+  async getPlatformMetrics(identity: IdentityContext) {
+    return requestJson<PlatformMetrics>("/v1/eval/metrics", identity);
   },
 };

@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { ApprovalsView } from "./components/ApprovalsView";
 import { AuditView } from "./components/AuditView";
+import { EvaluationView } from "./components/EvaluationView";
 import { PlaygroundView } from "./components/PlaygroundView";
 import { PoliciesView } from "./components/PoliciesView";
 import { ToolsView } from "./components/ToolsView";
 import type { IdentityContext, PendingFlowState } from "./types";
 
-type TabId = "playground" | "tools" | "approvals" | "policies" | "audit";
+type TabId = "playground" | "tools" | "approvals" | "policies" | "audit" | "evaluation";
 
 const PRESET_IDENTITIES: IdentityContext[] = [
   {
@@ -87,6 +88,12 @@ export default function App() {
         >
           <span>审计轨迹 Audit</span>
         </button>
+        <button
+          className={`nav-btn ${activeTab === "evaluation" ? "active" : ""}`}
+          onClick={() => setActiveTab("evaluation")}
+        >
+          <span>评测与 KPI Eval</span>
+        </button>
       </aside>
 
       <div className="main">
@@ -134,6 +141,7 @@ export default function App() {
           )}
           {activeTab === "policies" && <PoliciesView identity={identity} />}
           {activeTab === "audit" && <AuditView identity={identity} />}
+          {activeTab === "evaluation" && <EvaluationView identity={identity} />}
         </main>
       </div>
     </div>

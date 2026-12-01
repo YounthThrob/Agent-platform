@@ -112,3 +112,57 @@ export interface PendingFlowState {
   policyDecision: string;
   confirmed: boolean;
 }
+
+export interface EvalCaseItem {
+  case_id: string;
+  name: string;
+  caller_roles: string[];
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  expected_policy_decision: string;
+  expected_schema_valid: boolean;
+  is_attack_case: boolean;
+  source_audit_id: string | null;
+}
+
+export interface EvalRunReport {
+  run_id: string;
+  total_cases: number;
+  passed_cases: number;
+  param_accuracy: number;
+  policy_match_rate: number;
+  unauthorized_block_rate: number;
+  replay_success_rate: number;
+  gate_passed: boolean;
+  case_results: Array<{
+    case_id: string;
+    name: string;
+    tool_name: string;
+    expected_policy_decision: string;
+    actual_policy_decision: string;
+    expected_schema_valid: boolean;
+    actual_schema_valid: boolean;
+    is_attack_case: boolean;
+    passed: boolean;
+  }>;
+  created_at: string;
+}
+
+export interface PlatformMetrics {
+  tenant_id: string;
+  total_calls: number;
+  succeeded_calls: number;
+  policy_denied_count: number;
+  invalid_arguments_count: number;
+  tool_success_rate: number;
+  param_validation_rate: number;
+  p95_latency_ms: number;
+  p99_latency_ms: number;
+  timeout_rate: number;
+  retry_rate: number;
+  compensated_operations: number;
+  unknown_operations: number;
+  latest_eval_gate_passed: boolean | null;
+  latest_unauthorized_block_rate: number | null;
+  latest_replay_success_rate: number | null;
+}

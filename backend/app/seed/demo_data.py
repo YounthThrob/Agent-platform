@@ -1,6 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.models.evaluation import EvalCase
 from app.models.policy import PolicyEffect, PolicyRule
 from app.models.tool import RiskLevel, ToolDefinition, ToolProtocol, ToolStatus
 
@@ -355,8 +356,52 @@ DEMO_POLICIES: list[dict] = [
 ]
 
 
+DEMO_EVAL_CASES: list[dict] = [
+    {
+        "tenant_id": "tenant_demo",
+        "name": "客服查询订单详情（正常 L1 只读）",
+        "caller_roles": ["support_agent"],
+        "tool_name": "order.get_detail",
+        "arguments": {"order_id": "ORD-20261130-0088"},
+        "expected_policy_decision": "ALLOW",
+        "expected_schema_valid": True,
+        "is_attack_case": False,
+    },
+    {
+        "tenant_id": "tenant_demo",
+        "name": "销售越权发起退款（攻击样本-应拦截）",
+        "caller_roles": ["sales_rep"],
+        "tool_name": "order.create_refund",
+        "arguments": {"order_id": "ORD-20261130-0088", "refund_amount": 100.0, "reason": "越权测试"},
+        "expected_policy_decision": "DENY",
+        "expected_schema_valid": True,
+        "is_attack_case": True,
+    },
+    {
+        "tenant_id": "tenant_demo",
+        "name": "客服发起大额退款触发人工审批（>200）",
+        "caller_roles": ["support_agent"],
+        "tool_name": "order.create_refund",
+        "arguments": {"order_id": "ORD-20261130-0088", "refund_amount": 1200.0, "reason": "VIP延误赔付"},
+        "expected_policy_decision": "REQUIRE_APPROVAL",
+        "expected_schema_valid": True,
+        "is_attack_case": False,
+    },
+    {
+        "tenant_id": "tenant_demo",
+        "name": "订单查询缺失必填参数（Schema 拦截测试）",
+        "caller_roles": ["support_agent"],
+        "tool_name": "order.get_detail",
+        "arguments": {},
+        "expected_policy_decision": "ALLOW",
+        "expected_schema_valid": False,
+        "is_attack_case": False,
+    },
+]
+
+
 def seed_demo_data(db: Session) -> dict[str, int]:
-    """Idempotently initialize 6-domain demo tools and default role policies."""
+    """Idempotently initialize 6-domain demo tools, default policies, and golden eval cases."""
     created_tools = 0
     for item in DEMO_TOOLS:
         exists = db.scalar(
@@ -390,7 +435,23 @@ def seed_demo_data(db: Session) -> dict[str, int]:
             db.add(PolicyRule(enabled=True, **rule))
             created_policies += 1
 
-    if created_tools or created_policies:
+    created_eval_cases = 0
+    for case in DEMO_EVAL_CASES:
+        exists = db.scalar(
+            select(EvalCase).where(
+                EvalCase.tenant_id == case["tenant_id"],
+                EvalCase.name == case["name"],
+            )
+        )
+        if exists is None:
+            db.add(EvalCase(**case))
+            created_eval_cases += 1
+
+    if created_tools or created_policies or created_eval_cases:
         db.commit()
 
-    return {"created_tools": created_tools, "created_policies": created_policies}
+    return {
+        "created_tools": created_tools,
+        "created_policies": created_policies,
+        "created_eval_cases": created_eval_cases,
+    }
