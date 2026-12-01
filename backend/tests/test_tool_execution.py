@@ -130,15 +130,15 @@ def test_validate_arguments_and_guard_write_tools(db_session: Session, client: T
     assert resp_invalid.json()["status"] == "failed"
     assert resp_invalid.json()["error_code"] == "INVALID_ARGUMENTS"
 
-    # Authorized write tool blocked from direct auto execution in C2 -> 400
+    # Authorized high-risk write tool (L2) blocked from direct auto execution -> 400
     resp_write = client.post(
         "/v1/tools/execute",
         headers=SUPPORT_HEADERS,
         json={
-            "tool_name": "ticket.create_issue",
-            "arguments": {"title": "物流延误", "description": "客户反馈超48小时未更新"},
+            "tool_name": "order.create_refund",
+            "arguments": {"order_id": "ORD-20261130-0088", "refund_amount": 100.0, "reason": "延误退款"},
         },
     )
     assert resp_write.status_code == 400
     assert resp_write.json()["status"] == "failed"
-    assert resp_write.json()["error_code"] == "WRITE_OPERATION_NOT_ALLOWED_IN_AUTO"
+    assert resp_write.json()["error_code"] == "HIGH_RISK_WRITE_REQUIRES_PREPARE"

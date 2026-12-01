@@ -19,8 +19,12 @@ def db_session() -> Generator[Session, None, None]:
         future=True,
     )
     import app.models.audit  # noqa: F401
+    import app.models.operation  # noqa: F401
     import app.models.policy  # noqa: F401
     import app.models.tool  # noqa: F401
+    from app.adapters.mock_writes import reset_mock_write_stores
+
+    reset_mock_write_stores()
 
     Base.metadata.create_all(bind=engine)
     TestingSessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)

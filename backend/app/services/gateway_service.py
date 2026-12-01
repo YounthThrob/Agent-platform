@@ -7,11 +7,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.adapters.mock_readonly import execute_readonly_mock
+from app.adapters.mock_writes import execute_low_risk_write_mock
 from app.core.context import ExecutionContext
 from app.models.policy import PolicyEffect
 from app.models.tool import RiskLevel, ToolDefinition, ToolStatus
 from app.schemas.execution import ExecutionStatus, ToolExecuteRequest, ToolExecutionResult
-from app.services import audit_service, policy_service, registry_service
+from app.services import audit_service, operation_service, policy_service, registry_service
 from app.services.pii_masker import compute_args_hash, mask_pii_data
 
 
@@ -70,6 +71,46 @@ def _should_mask_response(tool: ToolDefinition) -> bool:
     return tool.risk_level == RiskLevel.L1.value or "pii" in tags
 
 
+def _is_high_risk_write(tool: ToolDefinition) -> bool:
+    return (not tool.is_read_only) and (
+        tool.supports_prepare or tool.risk_level in (RiskLevel.L2.value, RiskLevel.L3.value)
+    )
+
+
+def _record_and_return(
+    db: Session,
+    *,
+    http_status: int,
+    result: ToolExecutionResult,
+    ctx: ExecutionContext,
+    tool: ToolDefinition,
+    payload: ToolExecuteRequest,
+    args_hash: str,
+    matched_policy_ids: list[str],
+) -> tuple[int, ToolExecutionResult]:
+    audit_service.record_audit_log(
+        db,
+        trace_id=result.trace_id,
+        session_id=payload.context.session_id,
+        operation_id=result.operation_id,
+        ctx=ctx,
+        tool_name=tool.name,
+        tool_version=tool.version,
+        risk_level=tool.risk_level,
+        arguments=payload.arguments,
+        args_hash=args_hash,
+        policy_decision=result.policy_decision,
+        matched_policy_ids=matched_policy_ids,
+        result_status=result.status.value,
+        business_id=result.business_id,
+        error_code=result.error_code,
+        error_message=result.error_message,
+        latency_ms=result.latency_ms,
+        app_id=payload.context.app_id,
+    )
+    return http_status, result
+
+
 def execute_tool(
     db: Session,
     ctx: ExecutionContext,
@@ -84,6 +125,7 @@ def execute_tool(
 
     # Step 1: Runtime Policy Engine check (never invoke downstream before authorization)
     policy_eval = policy_service.evaluate_execution(db, ctx, tool)
+    matched_ids = list(policy_eval.matched_policy_ids)
     if policy_eval.decision != PolicyEffect.ALLOW.value:
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         result = ToolExecutionResult(
@@ -100,32 +142,21 @@ def execute_tool(
             latency_ms=latency_ms,
             trace_id=trace_id,
         )
-        audit_service.record_audit_log(
+        return _record_and_return(
             db,
-            trace_id=trace_id,
-            session_id=payload.context.session_id,
-            operation_id=operation_id,
+            http_status=status.HTTP_403_FORBIDDEN,
+            result=result,
             ctx=ctx,
-            tool_name=tool.name,
-            tool_version=tool.version,
-            risk_level=tool.risk_level,
-            arguments=payload.arguments,
+            tool=tool,
+            payload=payload,
             args_hash=args_hash,
-            policy_decision=policy_eval.decision,
-            matched_policy_ids=list(policy_eval.matched_policy_ids),
-            result_status=result.status.value,
-            business_id=None,
-            error_code=result.error_code,
-            error_message=result.error_message,
-            latency_ms=latency_ms,
-            app_id=payload.context.app_id,
+            matched_policy_ids=matched_ids,
         )
-        return status.HTTP_403_FORBIDDEN, result
 
-    # Step 2: Guard write operations from direct auto execution in C2
-    if not tool.is_read_only:
+    # Step 2: Guard high-risk write tools (L2/L3 or supports_prepare=True) from direct auto execution
+    if _is_high_risk_write(tool):
         latency_ms = int((time.perf_counter() - started_at) * 1000)
-        error_msg = f"Tool '{tool.name}' is a write operation and cannot execute directly in auto mode"
+        error_msg = f"High-risk write tool '{tool.name}' ({tool.risk_level}) requires prepare/confirm/commit flow"
         result = ToolExecutionResult(
             operation_id=operation_id,
             status=ExecutionStatus.FAILED,
@@ -134,35 +165,54 @@ def execute_tool(
             handoff_required=False,
             policy_decision=policy_eval.decision,
             data=None,
-            observation_summary=f"写操作工具 {tool.name} 禁止直接自动执行，需走写操作受控流程。",
-            error_code="WRITE_OPERATION_NOT_ALLOWED_IN_AUTO",
+            observation_summary=f"高风险写操作工具 {tool.name} 禁止直接自动执行，必须走 prepare/confirm/commit 流程。",
+            error_code="HIGH_RISK_WRITE_REQUIRES_PREPARE",
             error_message=error_msg,
             latency_ms=latency_ms,
             trace_id=trace_id,
         )
-        audit_service.record_audit_log(
+        return _record_and_return(
             db,
-            trace_id=trace_id,
-            session_id=payload.context.session_id,
-            operation_id=operation_id,
+            http_status=status.HTTP_400_BAD_REQUEST,
+            result=result,
             ctx=ctx,
-            tool_name=tool.name,
-            tool_version=tool.version,
-            risk_level=tool.risk_level,
-            arguments=payload.arguments,
+            tool=tool,
+            payload=payload,
             args_hash=args_hash,
-            policy_decision=policy_eval.decision,
-            matched_policy_ids=list(policy_eval.matched_policy_ids),
-            result_status=result.status.value,
-            business_id=None,
-            error_code=result.error_code,
-            error_message=result.error_message,
-            latency_ms=latency_ms,
-            app_id=payload.context.app_id,
+            matched_policy_ids=matched_ids,
         )
-        return status.HTTP_400_BAD_REQUEST, result
 
-    # Step 3: Validate arguments against tool input_schema
+    # Step 3: Require idempotency_key for L1 low-risk write tools
+    idem_key = payload.idempotency_key.strip() if payload.idempotency_key else None
+    if not tool.is_read_only and not idem_key:
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        error_msg = f"Write tool '{tool.name}' requires a non-empty idempotency_key"
+        result = ToolExecutionResult(
+            operation_id=operation_id,
+            status=ExecutionStatus.FAILED,
+            is_compensatable=tool.is_compensatable,
+            retryable=False,
+            handoff_required=False,
+            policy_decision=policy_eval.decision,
+            data=None,
+            observation_summary=f"写操作工具 {tool.name} 缺少必填的 idempotency_key。",
+            error_code="MISSING_IDEMPOTENCY_KEY",
+            error_message=error_msg,
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_400_BAD_REQUEST,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    # Step 4: Validate arguments against tool input_schema
     schema_errors = _validate_arguments(tool, payload.arguments)
     if schema_errors:
         latency_ms = int((time.perf_counter() - started_at) * 1000)
@@ -181,69 +231,140 @@ def execute_tool(
             latency_ms=latency_ms,
             trace_id=trace_id,
         )
-        audit_service.record_audit_log(
+        return _record_and_return(
             db,
-            trace_id=trace_id,
-            session_id=payload.context.session_id,
-            operation_id=operation_id,
+            http_status=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            result=result,
             ctx=ctx,
-            tool_name=tool.name,
-            tool_version=tool.version,
-            risk_level=tool.risk_level,
-            arguments=payload.arguments,
+            tool=tool,
+            payload=payload,
             args_hash=args_hash,
-            policy_decision=policy_eval.decision,
-            matched_policy_ids=list(policy_eval.matched_policy_ids),
-            result_status=result.status.value,
-            business_id=None,
-            error_code=result.error_code,
-            error_message=result.error_message,
-            latency_ms=latency_ms,
-            app_id=payload.context.app_id,
+            matched_policy_ids=matched_ids,
         )
-        return status.HTTP_422_UNPROCESSABLE_ENTITY, result
 
-    # Step 4: Execute read-only adapter and apply PII masking for sensitive tools
-    outcome = execute_readonly_mock(tool, payload.arguments, ctx)
-    response_data = mask_pii_data(outcome.data) if (outcome.data is not None and _should_mask_response(tool)) else outcome.data
+    # Step 5a: Read-only execution branch
+    if tool.is_read_only:
+        outcome = execute_readonly_mock(tool, payload.arguments, ctx)
+        response_data = (
+            mask_pii_data(outcome.data) if (outcome.data is not None and _should_mask_response(tool)) else outcome.data
+        )
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        result = ToolExecutionResult(
+            operation_id=operation_id,
+            status=ExecutionStatus.SUCCEEDED if outcome.succeeded else ExecutionStatus.FAILED,
+            business_id=outcome.business_id,
+            compensation_handle=None,
+            is_compensatable=tool.is_compensatable,
+            retryable=outcome.retryable,
+            handoff_required=False,
+            policy_decision=policy_eval.decision,
+            data=response_data,
+            observation_summary=outcome.observation_summary,
+            error_code=outcome.error_code,
+            error_message=outcome.error_message,
+            latency_ms=latency_ms,
+            trace_id=trace_id,
+        )
+        return _record_and_return(
+            db,
+            http_status=status.HTTP_200_OK,
+            result=result,
+            ctx=ctx,
+            tool=tool,
+            payload=payload,
+            args_hash=args_hash,
+            matched_policy_ids=matched_ids,
+        )
+
+    # Step 5b: L1 low-risk idempotent write branch
+    assert idem_key is not None
+    existing_op = operation_service.find_by_idempotency_key(
+        db,
+        tenant_id=ctx.tenant_id,
+        idempotency_key=idem_key,
+    )
+    if existing_op is not None:
+        if existing_op.tool_name != tool.name or existing_op.args_hash != args_hash:
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            error_msg = (
+                f"idempotency_key '{idem_key}' was already used for tool '{existing_op.tool_name}' "
+                "with different arguments"
+            )
+            result = ToolExecutionResult(
+                operation_id=operation_id,
+                status=ExecutionStatus.FAILED,
+                is_compensatable=tool.is_compensatable,
+                retryable=False,
+                handoff_required=False,
+                policy_decision=policy_eval.decision,
+                data=None,
+                observation_summary=f"幂等键 {idem_key} 参数冲突，拒绝重复执行。",
+                error_code="IDEMPOTENCY_CONFLICT",
+                error_message=error_msg,
+                latency_ms=latency_ms,
+                trace_id=trace_id,
+            )
+            return _record_and_return(
+                db,
+                http_status=status.HTTP_409_CONFLICT,
+                result=result,
+                ctx=ctx,
+                tool=tool,
+                payload=payload,
+                args_hash=args_hash,
+                matched_policy_ids=matched_ids,
+            )
+
+        cached_result = ToolExecutionResult.model_validate(existing_op.result_payload)
+        return status.HTTP_200_OK, cached_result
+
+    write_outcome = execute_low_risk_write_mock(tool, payload.arguments, ctx)
+    compensation_handle = (
+        f"comp_{uuid4().hex}" if (write_outcome.succeeded and tool.is_compensatable) else None
+    )
     latency_ms = int((time.perf_counter() - started_at) * 1000)
-
     result = ToolExecutionResult(
         operation_id=operation_id,
-        status=ExecutionStatus.SUCCEEDED if outcome.succeeded else ExecutionStatus.FAILED,
-        business_id=outcome.business_id,
-        compensation_handle=None,
+        status=ExecutionStatus.SUCCEEDED if write_outcome.succeeded else ExecutionStatus.FAILED,
+        business_id=write_outcome.business_id,
+        compensation_handle=compensation_handle,
         is_compensatable=tool.is_compensatable,
-        retryable=outcome.retryable,
+        retryable=False,
         handoff_required=False,
         policy_decision=policy_eval.decision,
-        data=response_data,
-        observation_summary=outcome.observation_summary,
-        error_code=outcome.error_code,
-        error_message=outcome.error_message,
+        data=write_outcome.data,
+        observation_summary=write_outcome.observation_summary,
+        error_code=write_outcome.error_code,
+        error_message=write_outcome.error_message,
         latency_ms=latency_ms,
         trace_id=trace_id,
     )
 
-    # Step 5: Persist immutable audit log
-    audit_service.record_audit_log(
+    operation_service.create_operation_record(
         db,
-        trace_id=trace_id,
-        session_id=payload.context.session_id,
         operation_id=operation_id,
-        ctx=ctx,
+        tenant_id=ctx.tenant_id,
+        user_id=ctx.user_id,
+        idempotency_key=idem_key,
         tool_name=tool.name,
         tool_version=tool.version,
         risk_level=tool.risk_level,
-        arguments=payload.arguments,
         args_hash=args_hash,
-        policy_decision=policy_eval.decision,
-        matched_policy_ids=list(policy_eval.matched_policy_ids),
-        result_status=result.status.value,
+        op_status=result.status.value,
         business_id=result.business_id,
-        error_code=result.error_code,
-        error_message=result.error_message,
-        latency_ms=latency_ms,
-        app_id=payload.context.app_id,
+        is_compensatable=tool.is_compensatable,
+        compensation_handle=compensation_handle,
+        compensation_payload=write_outcome.compensation_payload,
+        result_payload=result.model_dump(mode="json"),
     )
-    return status.HTTP_200_OK, result
+
+    return _record_and_return(
+        db,
+        http_status=status.HTTP_200_OK,
+        result=result,
+        ctx=ctx,
+        tool=tool,
+        payload=payload,
+        args_hash=args_hash,
+        matched_policy_ids=matched_ids,
+    )
