@@ -10,7 +10,7 @@
 | 时间段 | 主题 | 核心传达给面试官的信号 |
 | :--- | :--- | :--- |
 | **00:00 – 02:00（2 min）** | 业务痛点与平台定位 | 懂企业真实 AI 落地痛点，不把 Agent 当玩具，具备中台与安全视角 |
-| **02:00 – 05:00（3 min）** | 总体架构与双协议统一（FC + MCP） | 清晰的 7 大核心模块边界，“一份注册、双协议投影、统一网关执行” |
+| **02:00 – 05:00（3 min）** | 总体架构、UML 领域模型与双协议统一（FC + MCP） | 清晰的 7 大核心模块边界，“一份注册、双协议投影、统一网关执行” |
 | **05:00 – 09:00（4 min）** | 深水区设计（三阶段防篡改 / 幂等补偿 / 审批恢复 / `unknown` 收敛） | **最拉分环节**：分布式系统功底 + 零信任安全意识 + 不假定可回滚的工程现实感 |
 | **09:00 – 12:00（3 min）** | 现场 / 口述端到端 Demo 演示（VIP 大额退款全闭环） | 架构不是 PPT，已落地可运行系统并有真实闭环验证 |
 | **12:00 – 14:00（2 min）** | 4 大类 KPI 指标体系与 V2 离线回放门禁 | 数据驱动迭代、发布前用确定性回放把越权漏放挡在上线前 |
@@ -36,24 +36,157 @@
 
 ---
 
-## 2. 总体架构与双协议统一（02:00 – 05:00）
+## 2. 总体架构、UML 领域模型与双协议统一（02:00 – 05:00）
 
-### 7 大核心模块（对应代码位置）
+### 2.1 系统分层架构图（7 大核心模块）
 
-```text
-AI 应用 / Agent 编排层
-   ├── OpenAI Function Calling (/v1/tools/schemas & /v1/tools/execute)
-   └── MCP Server Gateway      (POST /mcp Streamable HTTP & GET /mcp/sse)
-                 │
-                 ▼  (统一归一化，绝不允许绕过网关)
-        ┌─────────────────┐
-        │   Tool Gateway  │ ──► 限流 (429) / 熔断 (503) / 只读安全重试 / PII 脱敏
-        └────────┬────────┘
-                 │
-    ┌────────────┼────────────┬──────────────┬──────────────┐
-    ▼            ▼            ▼              ▼              ▼
-Tool Registry  Policy Engine  Approval Svc   State Store    Audit Log ──► Evaluation (V2)
-(版本/Schema)  (RBAC+ABAC)    (人审/防自审)  (幂等/Ckpt)    (不可篡改)    (回放门禁/KPI)
+```mermaid
+flowchart TB
+    subgraph Clients["AI 应用与治理接入层"]
+        A1["智能客服 / 销售 Copilot"]
+        A2["MCP Client (IDE / Agent)"]
+        A3["React/TS 治理控制台"]
+    end
+
+    subgraph Adapters["统一协议适配层 (绝不绕过网关)"]
+        FC["Function Calling Adapter\nGET /v1/tools/schemas · POST /v1/tools/execute"]
+        MCP["MCP Server Gateway\nPOST /mcp (JSON-RPC 2.0) · GET /mcp/sse"]
+    end
+
+    subgraph Core["ATEP 核心治理与执行层 (FastAPI)"]
+        GW["Tool Gateway\n归一化 / Schema校验 / 限流429 / 熔断503 / 只读重试 / PII脱敏"]
+        REG["Tool Registry\n元数据 / 版本 / L0-L3风险分级"]
+        POL["Policy Engine\n多租户 Default Deny / Explicit DENY / 参数风控"]
+        APP["Approval Service\n异步人审 / 二次确认 / 防自审"]
+        ST["State Store\n幂等账本 / 补偿句柄 / Agent Checkpoint"]
+        AUD["Audit Log\n不可篡改脱敏全链路留痕"]
+        EVAL["Evaluation (V2)\nGolden Dataset / 无副作用回放门禁 / KPI"]
+    end
+
+    subgraph Downstream["6 大业务域下游适配器"]
+        D1["知识库 / 订单 / CRM (只读+写)"]
+        D2["工单 / 邮件 / OA 审批 (L1-L3)"]
+    end
+
+    A1 --> FC
+    A2 --> MCP
+    A3 --> FC & MCP
+    FC & MCP --> GW
+
+    GW <--> REG
+    GW <--> POL
+    GW <--> APP
+    GW <--> ST
+    GW --> AUD
+    AUD --> EVAL
+    GW --> D1 & D2
+```
+
+### 2.2 核心领域模型 UML 类图（对应后端真实 ORM 实体）
+
+```mermaid
+classDiagram
+    class ToolDefinition {
+        +string id
+        +string name
+        +string domain
+        +string version
+        +json input_schema
+        +string risk_level
+        +bool is_read_only
+        +bool supports_prepare
+        +bool is_compensatable
+        +string status
+    }
+
+    class PolicyRule {
+        +string id
+        +string tenant_id
+        +string role
+        +string tool_pattern
+        +string effect
+        +string max_risk_level
+        +bool enabled
+    }
+
+    class ToolOperation {
+        +string operation_id
+        +string tenant_id
+        +string idempotency_key
+        +string tool_name
+        +string args_hash
+        +string status
+        +string business_id
+        +string compensation_handle
+        +string confirm_token_hash
+        +bool requires_approval
+        +string approval_id
+        +datetime token_expires_at
+    }
+
+    class ApprovalRecord {
+        +string approval_id
+        +string operation_id
+        +string tenant_id
+        +string requester_id
+        +list required_roles
+        +string status
+        +string impact_summary
+        +string approver_id
+        +datetime expires_at
+    }
+
+    class AgentCheckpoint {
+        +string checkpoint_id
+        +string session_id
+        +string tenant_id
+        +json state_snapshot
+        +string waiting_operation_id
+        +string waiting_approval_id
+        +string status
+    }
+
+    class AuditLog {
+        +string audit_id
+        +string trace_id
+        +string operation_id
+        +string tenant_id
+        +json args_summary
+        +string args_hash
+        +string policy_decision
+        +string result_status
+        +int latency_ms
+        +int retry_count
+    }
+
+    class EvalCase {
+        +string case_id
+        +string tenant_id
+        +list caller_roles
+        +string tool_name
+        +json arguments
+        +string expected_policy_decision
+        +bool is_attack_case
+        +string source_audit_id
+    }
+
+    class EvalRun {
+        +string run_id
+        +string tenant_id
+        +float param_accuracy
+        +float unauthorized_block_rate
+        +float replay_success_rate
+        +bool gate_passed
+    }
+
+    ToolDefinition "1" --> "0..*" ToolOperation : executes_as
+    PolicyRule "0..*" ..> ToolDefinition : governs
+    ToolOperation "1" --> "0..1" ApprovalRecord : requires
+    AgentCheckpoint "0..*" --> "0..1" ToolOperation : waits_on
+    AgentCheckpoint "0..*" --> "0..1" ApprovalRecord : resumes_after
+    ToolOperation "1" --> "1..*" AuditLog : audited_by
+    AuditLog "0..1" ..> EvalCase : promoted_to
+    EvalCase "1..*" ..> EvalRun : replayed_in
 ```
 
 ### 讲什么
@@ -66,33 +199,133 @@ Tool Registry  Policy Engine  Approval Svc   State Store    Audit Log ──► 
 
 ## 3. 四大深水区设计（05:00 – 09:00 · 核心加分项）
 
-### 深水区 ①：零信任身份 & `prepare / confirm / commit` 防 TOCTOU 篡改
+### 深水区 ①：零信任身份、`prepare / confirm / commit` 防 TOCTOU 与异步人审恢复
+
+#### 时序图：VIP 大额退款（>¥200）异步审批 + Checkpoint 挂起恢复 + 防篡改提交
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Agent as AI 应用 / Agent 编排层
+    participant GW as Tool Gateway
+    participant POL as Policy Engine
+    participant APP as Approval Service
+    participant ST as State Store
+    participant Mgr as 业务主管 (manager)
+    participant DS as 订单退款系统
+    participant AUD as Audit Log
+
+    Agent->>GW: POST /v1/tools/execute (phase=prepare, refund_amount=1200)
+    GW->>POL: 1. 校验租户/角色权限 + 参数风控阈值 (>200)
+    POL-->>GW: ALLOW + REQUIRE_APPROVAL (roles: manager/finance)
+    GW->>DS: 业务预检 (校验订单存在且金额<=总额)
+    DS-->>GW: 预检通过 + impact_summary
+    GW->>APP: 创建审批单 (签发 approval_id)
+    GW->>ST: 落盘 ToolOperation(prepared, args_hash, SHA256(confirm_token))
+    GW->>AUD: 记录 prepare 审计日志
+    GW-->>Agent: 200 pending (operation_id, approval_id, confirm_token, impact_summary)
+
+    Agent->>ST: POST /v1/checkpoints (保存会话快照 state_snapshot, SUSPENDED)
+    Note over Agent,Mgr: Agent 释放连接挂起，等待异步审批（可跨小时）
+
+    Mgr->>APP: POST /v1/approvals/{approval_id}/decision (APPROVE)
+    APP->>APP: 校验角色权限 & 禁止发起人自审 & 未过期
+    APP->>ST: 更新 Approval=APPROVED, Operation=approved
+    APP->>AUD: 记录审批决策审计日志
+
+    Agent->>ST: POST /v1/checkpoints/{id}/resume
+    ST-->>Agent: 200 RESUMED (返回原始 state_snapshot 与凭证)
+
+    Agent->>GW: POST /v1/tools/execute (phase=commit, approval_id + confirm_token + idempotency_key)
+    GW->>ST: 幂等查重 (同键同参返回缓存 / 同键异参 409)
+    GW->>GW: 强校验 approval=APPROVED + Token哈希/有效期 + args_hash 防TOCTOU篡改
+    alt 参数被篡改 (如金额改为 10000)
+        GW->>AUD: 记录高危安全审计 (ARGS_TAMPERED)
+        GW-->>Agent: 403 Forbidden (ARGS_TAMPERED)
+    else 校验全部通过
+        GW->>DS: 正式执行退款 (严禁自动重试)
+        DS-->>GW: 返回退款单号 RF-xxxx
+        GW->>ST: 原子消费 Token & 落盘 succeeded + compensation_handle
+        GW->>AUD: 记录 ALLOW_WITH_APPROVAL 审计日志
+        GW-->>Agent: 200 succeeded (business_id, compensation_handle)
+    end
+```
+
 - **身份绝不信任模型参数**：`tenant_id / user_id / roles` 强制从可信网关 Header（`X-Tenant-Id` 等，生产换 JWT）解析，**严禁采信 LLM 生成的 `arguments` 中的用户 ID**。
 - **策略优先级**：**Default Deny + Explicit `DENY` > `ALLOW`**，并叠加参数级 ABAC 风控（如 `order.create_refund` 金额 ≤ ¥200 走用户二次确认，> ¥200 强制路由主管审批）。
-- **防 TOCTOU（检查时到使用时篡改）**（`services/gateway_service.py`）：
-  - `prepare` 阶段完成业务预检（如校验退款金额不超过订单总额）、生成人类可读 `impact_summary`、计算规范化参数摘要 `args_hash = SHA256(canonical_json(args))`，并签发短时效一次性 `confirm_token`（数据库仅存 SHA-256 哈希）；
-  - `commit` 阶段重新计算参数哈希并与 `prepare` 锁定的 `args_hash` 做常量时间比对（`hmac.compare_digest`）。哪怕模型或中间链路把确认过的 100 元改成 1000 元，立刻 `403 ARGS_TAMPERED` 拦截并落高危审计！
+- **防 TOCTOU（检查时到使用时篡改）**（`services/gateway_service.py`）：`prepare` 锁定 `args_hash = SHA256(canonical_json(args))`，`commit` 用 `hmac.compare_digest` 常量时间比对，哪怕改 1 分钱立刻 `403 ARGS_TAMPERED` 拦截。
+- **职责分离（Separation of Duties）**（`services/approval_service.py`）：普通用户即使同时拥有主管角色也禁止自审（`403 SELF_APPROVAL_FORBIDDEN`）。
 
-### 深水区 ②：写操作幂等账本 & 显式补偿（不假定每个操作可回滚）
-- **State Store 幂等账本**（`models/operation.py` & `services/operation_service.py`）：
-  - 以 `(tenant_id, idempotency_key)` 建立唯一约束：
-    - **同键同参重放**：直接返回首次缓存的 `operation_id / business_id`，不重复落库；
-    - **同键异参冲突**：直接 `409 IDEMPOTENCY_CONFLICT` 拦截。
-- **可补偿 vs 不可逆**：
-  - `ticket.create_issue`、`crm.update_opportunity_stage`、`order.create_refund` 成功后签发不透明 `compensation_handle`，支持 `POST /v1/operations/{id}/compensate` 逆向撤销（恢复商机变更前快照、取消工单、撤回退款单）；
-  - `mail.send_external_email`（L3 不可逆）明确返回 `is_compensatable: false`、`compensation_handle: null`，严禁假定能回滚。
+---
 
-### 深水区 ③：异步人审 + 防自审 + Agent Checkpoint 挂起恢复
-- **职责分离（Separation of Duties）**（`services/approval_service.py`）：大额退款 / P0 升级生成 `approval_id`，普通用户即使同时拥有主管角色也禁止自审（`403 SELF_APPROVAL_FORBIDDEN`）。
-- **长时等待不丢状态**（`services/checkpoint_service.py`）：审批可能等待数小时，网关无状态不占连接；编排层调用 `POST /v1/checkpoints` 持久化会话快照进入 `SUSPENDED`，待主管批准后调用 `POST /v1/checkpoints/{id}/resume` 无损拉起上下文，携带 **`approval_id + confirm_token + idempotency_key`** 三元组完成 `commit`。
+### 深水区 ②：写操作状态机、幂等账本、显式补偿与 `unknown` 收敛
 
-### 深水区 ④：网关韧性与 `unknown` 状态收敛（严禁写操作盲目重试）
-- **只读 vs 写操作差异化容错**（`services/resilience.py` & `services/gateway_service.py`）：
-  - **限流 & 熔断**：`(tenant_id, tool_name)` 滑动窗口限流返回 `429 RATE_LIMITED`；工具连续故障触发熔断返回 `503 CIRCUIT_OPEN` + `handoff_required: true`，冷却后自动探活恢复；
-  - **只读超时**：最多 2 次安全自动重试并记录 `retry_count`；
-  - **写操作超时**：**严禁自动重试！** 直接持久化 `status: "unknown"` 返回给 Agent：
-    - 支持查单的写操作（如工单/退款）调用 `POST /v1/operations/{id}/reconcile` 凭 `idempotency_key` 查下游对账，收敛为 `succeeded`（下游已落库补发 `business_id`）或 `failed`（下游未执行）；
-    - 不可逆外部邮件保持 `unknown` 并置 `handoff_required: true` 转人工核对。
+#### UML 状态图：工具操作全生命周期与非理想状态收敛（不假定可回滚）
+
+```mermaid
+stateDiagram-v2
+    [*] --> PREPARED : 高风险写 phase=prepare 预检通过
+    PREPARED --> CONFIRMED : L2小额/L3 用户二次确认 (confirm_token)
+    PREPARED --> APPROVED : 超风控阈值 主管批准 (approval_id)
+    PREPARED --> FAILED : 审批驳回 / 审批或Token过期
+
+    [*] --> COMMITTING : L0/L1 只读或低风险幂等写直入
+    CONFIRMED --> COMMITTING : phase=commit (防TOCTOU+幂等校验通过)
+    APPROVED --> COMMITTING : phase=commit (三元组+防TOCTOU校验通过)
+
+    COMMITTING --> SUCCEEDED : 下游明确返回成功
+    COMMITTING --> FAILED : 下游明确业务拒单 / 参数错 / 策略拒绝
+    COMMITTING --> UNKNOWN : 写操作下游超时 (严禁自动重试!)
+
+    UNKNOWN --> SUCCEEDED : POST /reconcile 查单确认下游已落库
+    UNKNOWN --> FAILED : POST /reconcile 查单确认下游未执行
+    UNKNOWN --> HUMAN_HANDOFF : 不可逆动作 (如L3发邮件) 无查单能力 -> handoff_required=true
+
+    SUCCEEDED --> COMPENSATED : POST /compensate (仅限 is_compensatable=true 且句柄匹配)
+    SUCCEEDED --> [*]
+    FAILED --> [*]
+    COMPENSATED --> [*]
+    HUMAN_HANDOFF --> [*]
+```
+
+- **State Store 幂等账本**（`models/operation.py` & `services/operation_service.py`）：以 `(tenant_id, idempotency_key)` 唯一约束，同键同参重放直接返回缓存结果，同键异参返回 `409 IDEMPOTENCY_CONFLICT`。
+- **可补偿 vs 不可逆**：`ticket.create_issue`、`crm.update_opportunity_stage`、`order.create_refund` 返回 `compensation_handle` 支持撤销；`mail.send_external_email`（L3 不可逆）返回 `is_compensatable: false`、`compensation_handle: null`。
+- **只读 vs 写操作差异化容错**（`services/resilience.py`）：
+  - 限流 `(tenant_id, tool_name)` 返回 `429 RATE_LIMITED`；连续故障熔断返回 `503 CIRCUIT_OPEN` + `handoff_required: true`，冷却后探活恢复；
+  - 只读超时最多 2 次安全自动重试并记录 `retry_count`；写操作超时**严禁自动重试**，落盘 `unknown` 后走 `/reconcile` 查单对账或转人工。
+
+---
+
+### 深水区 ③：MCP 双协议统一管控 & V2 离线回放门禁时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant MCPClient as MCP Client (IDE / Agent)
+    participant MCPGW as MCP Server Gateway (/mcp)
+    participant GW as Tool Gateway + Policy Engine
+    participant AUD as Audit Log
+    participant Eng as 算法/评测工程师
+    participant EVAL as Evaluation Replay Engine (V2)
+
+    Note over MCPClient,AUD: 1. MCP 双协议零绕过执行链路
+    MCPClient->>MCPGW: POST /mcp (method="tools/list", X-Tenant-Id, X-User-Roles)
+    MCPGW->>GW: 按角色最小权限裁剪 ACTIVE 最新版本工具
+    MCPGW-->>MCPClient: tools[] (含 inputSchema + readOnlyHint/destructiveHint)
+
+    MCPClient->>MCPGW: POST /mcp (method="tools/call", params={name, arguments, _meta})
+    MCPGW->>GW: 转换为标准 ToolExecuteRequest 复用全套安全护栏
+    GW->>AUD: 写入脱敏审计记录 (audit_id, args_summary, policy_decision)
+    GW-->>MCPGW: ToolExecutionResult
+    MCPGW-->>MCPClient: JSON-RPC 2.0 (content + structuredContent + isError)
+
+    Note over AUD,EVAL: 2. V2 审计沉淀 Golden Dataset 与无副作用发布门禁
+    Eng->>EVAL: POST /v1/eval/cases/from-audit/{audit_id} (沉淀越权攻击/正常样本)
+    AUD-->>EVAL: 读取历史角色、工具、脱敏参数与期望策略决策
+    Eng->>EVAL: POST /v1/eval/runs (策略/Schema 变更上线前触发回归)
+    EVAL->>GW: 无副作用重放 Registry + Policy + Schema + 审批路由 (不触达真实写库)
+    EVAL-->>Eng: 201 EvalRunReport (param_accuracy, unauthorized_block_rate, gate_passed)
+```
 
 ---
 
