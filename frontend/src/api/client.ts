@@ -172,8 +172,12 @@ export const apiClient = {
     return requestJson<EvalCaseItem[]>("/v1/eval/cases", identity);
   },
 
+  async listEvalRuns(identity: IdentityContext) {
+    return requestJson<EvalRunReport[]>("/v1/eval/runs", identity);
+  },
+
   async runEvalReplay(identity: IdentityContext) {
-    return requestJson<EvalRunReport>("/v1/eval/runs", identity, {
+    return requestJson<EvalRunReport | { detail?: { error_code?: string; message?: string } }>("/v1/eval/runs", identity, {
       method: "POST",
       body: JSON.stringify({ min_param_accuracy: 0.9, min_unauthorized_block_rate: 1.0 }),
     });

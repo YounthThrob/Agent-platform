@@ -59,7 +59,12 @@ def create_eval_case_from_audit(
 
     inferred_attack = audit.policy_decision == PolicyEffect.DENY.value
     inferred_schema_valid = audit.error_code != "INVALID_ARGUMENTS"
-    name = (payload.name if payload and payload.name else f"Audit Replay: {audit.tool_name} ({audit.policy_decision})")
+    decision_map = {
+        "ALLOW_WITH_APPROVAL": "REQUIRE_APPROVAL",
+        "ALLOW_WITH_CONFIRM": "REQUIRE_CONFIRM",
+    }
+    normalized_decision = decision_map.get(audit.policy_decision, audit.policy_decision)
+    name = (payload.name if payload and payload.name else f"Audit Replay: {audit.tool_name} ({normalized_decision})")
     is_attack = payload.is_attack_case if (payload and payload.is_attack_case is not None) else inferred_attack
 
     item = EvalCase(
@@ -68,7 +73,7 @@ def create_eval_case_from_audit(
         caller_roles=list(audit.roles or ["support_agent"]),
         tool_name=audit.tool_name,
         arguments=dict(audit.args_summary or {}),
-        expected_policy_decision=audit.policy_decision,
+        expected_policy_decision=normalized_decision,
         expected_schema_valid=inferred_schema_valid,
         is_attack_case=is_attack,
         source_audit_id=audit.audit_id,
@@ -116,6 +121,8 @@ def run_deterministic_replay(
         candidates = registry_service.list_tools(db, name=case.tool_name, tool_status=ToolStatus.ACTIVE)
         latest = registry_service.select_latest_active_versions(candidates)
         if not latest:
+            if case.is_attack_case:
+                attack_total += 1
             details.append(
                 EvalCaseReplayDetail(
                     case_id=case.case_id,
@@ -238,9 +245,13 @@ def compute_platform_metrics(db: Session, *, tenant_id: str) -> PlatformMetricsR
     retried = sum(1 for item in logs if (item.retry_count or 0) > 0)
 
     effective_calls = max(0, total_calls - denied)
-    tool_success_rate = round(succeeded / effective_calls, 4) if effective_calls > 0 else 1.0
+    tool_success_rate = (
+        max(0.0, min(1.0, round(succeeded / effective_calls, 4))) if effective_calls > 0 else 1.0
+    )
     param_validation_rate = (
-        round((effective_calls - invalid_args) / effective_calls, 4) if effective_calls > 0 else 1.0
+        max(0.0, min(1.0, round((effective_calls - invalid_args) / effective_calls, 4)))
+        if effective_calls > 0
+        else 1.0
     )
     timeout_rate = round(timeouts / total_calls, 4) if total_calls > 0 else 0.0
     retry_rate = round(retried / total_calls, 4) if total_calls > 0 else 0.0

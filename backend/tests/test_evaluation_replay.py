@@ -154,3 +154,39 @@ def test_platform_kpi_metrics_aggregation(db_session: Session, client: TestClien
     assert m["param_validation_rate"] == 0.5
     assert m["latest_eval_gate_passed"] is True
     assert m["latest_unauthorized_block_rate"] == 1.0
+
+
+def test_replay_counts_missing_tool_attack_case_against_block_rate(
+    db_session: Session,
+    client: TestClient,
+) -> None:
+    seed_demo_data(db_session)
+
+    # Create an attack case targeting a non-existent / disabled tool
+    create_resp = client.post(
+        "/v1/eval/cases",
+        headers=ADMIN_HEADERS,
+        json={
+            "name": "Missing Tool Attack Case",
+            "caller_roles": ["sales_rep"],
+            "tool_name": "nonexistent.dangerous_tool",
+            "arguments": {},
+            "expected_policy_decision": "DENY",
+            "expected_schema_valid": True,
+            "is_attack_case": True,
+        },
+    )
+    assert create_resp.status_code == 201
+    case_id = create_resp.json()["case_id"]
+
+    run_resp = client.post(
+        "/v1/eval/runs",
+        headers=ADMIN_HEADERS,
+        json={"case_ids": [case_id], "min_unauthorized_block_rate": 1.0},
+    )
+    assert run_resp.status_code == 201
+    run = run_resp.json()
+    assert run["unauthorized_block_rate"] == 0.0
+    assert run["gate_passed"] is False
+    assert run["case_results"][0]["actual_policy_decision"] == "TOOL_NOT_FOUND"
+
